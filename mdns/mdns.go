@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -143,6 +144,9 @@ type MdnsManager struct {
 	muxReport,
 	muxAnnounced,
 	shutdownMux sync.Mutex
+
+	// muxDeliver keeps reports to the hub one at a time, see deliver
+	muxDeliver sync.Mutex
 }
 
 func shortenString(s string, maxLen int) string {
@@ -1223,6 +1227,12 @@ func (m *MdnsManager) processShipMdnsEntry(elements map[string]string, serviceNa
 	} else if exists {
 		// Update existing entry with new metadata and merge addresses
 
+		// on a copy, stored below when it changed: the stored entry is read
+		// by reports while this runs
+		changed := *entry
+		changed.Addresses = slices.Clone(entry.Addresses)
+		entry = &changed
+
 		// Update all metadata fields (they may have changed)
 		if entry.Brand != brand || entry.Type != deviceType || entry.Model != model ||
 			entry.Serial != serial || entry.Identifier != identifier ||
@@ -1305,9 +1315,7 @@ func (m *MdnsManager) processShipMdnsEntry(elements map[string]string, serviceNa
 		return
 	}
 
-	// Report entries keyed by SKI for Hub compatibility
-	entries := m.copyMdnsEntries()
-	go reportIntf.ReportMdnsEntries(entries, true)
+	m.deliver(reportIntf, true)
 }
 
 func (m *MdnsManager) RequestMdnsEntries() {
@@ -1316,9 +1324,24 @@ func (m *MdnsManager) RequestMdnsEntries() {
 		return
 	}
 
-	// Report entries keyed by SKI for Hub compatibility
-	entries := m.copyMdnsEntries()
-	go reportIntf.ReportMdnsEntries(entries, false)
+	m.deliver(reportIntf, false)
+}
+
+// deliver reports the entries to the hub without blocking the caller.
+//
+// The reports go out one at a time, and each one copies the entries when it
+// is its turn, not when it was asked for. A copy taken when asked could reach
+// the hub after a newer one, since goroutines run in no fixed order. The hub
+// then takes a device it has just seen for gone, cancels the connection it
+// had scheduled and never tries again, because nothing changed in mDNS.
+func (m *MdnsManager) deliver(reportIntf api.MdnsReportInterface, newEntries bool) {
+	go func() {
+		m.muxDeliver.Lock()
+		defer m.muxDeliver.Unlock()
+
+		// Report entries keyed by SKI for Hub compatibility
+		reportIntf.ReportMdnsEntries(m.copyMdnsEntries(), newEntries)
+	}()
 }
 
 // initializeProviderWithFallback attempts to initialize Avahi first, then falls back to Zeroconf
