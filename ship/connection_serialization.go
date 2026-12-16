@@ -102,7 +102,11 @@ func (c *ShipConnection) processShipJsonMessage(message []byte, target any) erro
 // shipMessage transforms a SHIP model into EEBUS specific JSON
 func (c *ShipConnection) shipMessage(typ byte, model interface{}) ([]byte, error) {
 	if isClosed, err := c.dataWriter.IsDataConnectionClosed(); isClosed {
-		c.CloseConnection(false, 0, "")
+		// the termination announce of CloseConnection gets here too, when the
+		// remote closed first: that close goes on by itself
+		if !c.closing.Load() {
+			c.CloseConnection(false, 0, "")
+		}
 		return nil, err
 	}
 

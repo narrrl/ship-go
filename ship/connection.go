@@ -2,6 +2,7 @@ package ship
 
 import (
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/enbility/ship-go/api"
@@ -59,6 +60,10 @@ type ShipConnection struct {
 	acceptedProlongationRequests int
 
 	shutdownOnce sync.Once
+	// closing is set once CloseConnection runs: a message sent while closing
+	// that finds the data connection closed must not close again, which would
+	// wait on shutdownOnce from inside it
+	closing atomic.Bool
 
 	// limits logging of dropped SPINE data to once per connection
 	droppedDataLogOnce sync.Once

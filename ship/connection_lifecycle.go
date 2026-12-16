@@ -75,6 +75,8 @@ func (c *ShipConnection) ShipHandshakeState() (model.ShipMessageExchangeState, e
 // CloseConnection closes this ship connection
 func (c *ShipConnection) CloseConnection(safe bool, code int, reason string) {
 	c.shutdownOnce.Do(func() {
+		c.closing.Store(true)
+
 		// Stop timer and wait for completion with a reasonable timeout
 		done := c.stopHandshakeTimer()
 		select {

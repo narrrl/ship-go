@@ -1,10 +1,14 @@
 package ship
 
 import (
+	"errors"
 	"testing"
+	"time"
 
+	"github.com/enbility/ship-go/mocks"
 	"github.com/enbility/ship-go/model"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/suite"
 )
 
@@ -69,6 +73,29 @@ func (s *ConnectionLifecycleSuite) TestCloseConnection_DataExchange_AnnouncesTer
 	msg := s.sentShipMessage()
 	if assert.NotNil(s.T(), msg) {
 		assert.Equal(s.T(), model.MsgTypeEnd, msg[0])
+	}
+}
+
+// The remote closed the websocket while this side closes the connection: the
+// termination announce finds the data connection closed, and closing again
+// from there must not wait on the close already running.
+func (s *ConnectionLifecycleSuite) TestCloseConnection_RemoteClosedFirst_Returns() {
+	writer := mocks.NewWebsocketDataWriterInterface(s.T())
+	writer.EXPECT().InitDataProcessing(mock.Anything).Return().Maybe()
+	writer.EXPECT().IsDataConnectionClosed().Return(true, errors.New("connection is closed")).Maybe()
+	writer.EXPECT().CloseDataConnection(mock.Anything, mock.Anything).Return().Maybe()
+	sut := NewConnectionHandler(s.infoProvider, writer, ShipRoleServer, "LocalShipID", "RemoveDevice", "RemoteShipID")
+	sut.smeState = model.SmeStateComplete
+
+	done := make(chan struct{})
+	go func() {
+		sut.CloseConnection(true, 0, "User Close")
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		s.T().Fatal("CloseConnection did not return: it waits on itself")
 	}
 }
 
