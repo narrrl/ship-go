@@ -278,7 +278,7 @@ func TestWebSocketStress(t *testing.T) {
 		totalMessages := atomic.LoadInt32(&sentCount)
 		throughput := float64(totalMessages) / duration.Seconds()
 		t.Logf("Throughput: %.2f messages/second (%d messages in %v)", throughput, totalMessages, duration)
-		t.Logf("Send errors: %d, Received: %d", sendErrors, receivedCount)
+		t.Logf("Send errors: %d, Received: %d", atomic.LoadInt32(&sendErrors), atomic.LoadInt32(&receivedCount))
 
 		// Close connection
 		ws.CloseDataConnection(websocket.CloseNormalClosure, "throughput test complete")
