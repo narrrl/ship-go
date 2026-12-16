@@ -3,6 +3,7 @@ package pairing
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -189,7 +190,7 @@ func (suite *ListenerTestSuite) TestValidatePairingRequest_ValidHMAC() {
 	// Mock successful trust establishment
 	suite.mockHub.EXPECT().
 		OnPairingSuccess(txtRecord.TrustId, txtRecord.TrustPar).
-		Return().
+		Return(nil).
 		Maybe()
 
 	// Start listener to make it active
@@ -310,7 +311,7 @@ func (suite *ListenerTestSuite) TestMdnsDiscovery_ForOurDevice() {
 	suite.mockHistory.EXPECT().HasSeenDigest(mock.AnythingOfType("string"), mock.AnythingOfType("string")).Return(false).Maybe()
 	suite.mockHistory.EXPECT().RecordPairing(mock.AnythingOfType("string"), mock.AnythingOfType("string")).Return().Maybe()
 	// Note: ShouldAutoTrust removed - autonomous acceptance
-	suite.mockHub.EXPECT().OnPairingSuccess(mock.AnythingOfType("string"), mock.AnythingOfType("string")).Return().Maybe()
+	suite.mockHub.EXPECT().OnPairingSuccess(mock.AnythingOfType("string"), mock.AnythingOfType("string")).Return(nil).Maybe()
 
 	// Test mDNS discovery callback
 	result := suite.sut.handleMdnsDiscovery(txtRecord)
@@ -629,7 +630,7 @@ func (suite *ListenerTestSuite) TestAddCuDeviceReplacement_NewDeviceAfterTimeout
 	// Mock successful trust establishment - this triggers trust replacement in hub
 	suite.mockHub.EXPECT().
 		OnPairingSuccess(txtRecord.TrustId, txtRecord.TrustPar).
-		Return().
+		Return(nil).
 		Maybe()
 
 	// Start listener
@@ -684,7 +685,7 @@ func (suite *ListenerTestSuite) TestAddCuDeviceReplacement_SameDeviceRepairing_S
 	// Mock successful trust establishment
 	suite.mockHub.EXPECT().
 		OnPairingSuccess(txtRecord.TrustId, txtRecord.TrustPar).
-		Return().
+		Return(nil).
 		Maybe()
 
 	// Start listener
@@ -775,7 +776,7 @@ func (suite *ListenerTestSuite) TestAddCuDeviceReplacement_NoExistingDevice_Shou
 
 	suite.mockHub.EXPECT().
 		OnPairingSuccess(txtRecord.TrustId, txtRecord.TrustPar).
-		Return().
+		Return(nil).
 		Maybe()
 
 	// Start listener
@@ -974,7 +975,7 @@ func (suite *ListenerTestSuite) TestProcessPendingEntries_SingleValidRecord_Shou
 
 	suite.mockHub.EXPECT().
 		OnPairingSuccess(txtRecord.TrustId, txtRecord.TrustPar).
-		Return().
+		Return(nil).
 		Maybe()
 
 	// Act
@@ -1034,7 +1035,7 @@ func (suite *ListenerTestSuite) TestProcessPendingEntries_MultipleValidRecords_S
 
 	suite.mockHub.EXPECT().
 		OnPairingSuccess(mock.Anything, mock.Anything).
-		Return().
+		Return(nil).
 		Maybe()
 
 	// Act
@@ -1092,7 +1093,7 @@ func (suite *ListenerTestSuite) TestProcessPendingEntries_MixValidInvalidRecords
 
 	suite.mockHub.EXPECT().
 		OnPairingSuccess(validRecord.TrustId, validRecord.TrustPar).
-		Return().
+		Return(nil).
 		Maybe()
 
 	// Act
@@ -1245,7 +1246,7 @@ func (suite *ListenerTestSuite) TestStartListening_EvaluatesCurrentRecords() {
 	mockHistory.EXPECT().RecordPairing(api.AlgorithmHMACSHA256, txtRecord.Digest).Return().Once()
 
 	accepted := make(chan struct{})
-	mockHub.EXPECT().OnPairingSuccess(txtRecord.TrustId, txtRecord.TrustPar).Return().Once().
+	mockHub.EXPECT().OnPairingSuccess(txtRecord.TrustId, txtRecord.TrustPar).Return(nil).Once().
 		Run(func(mock.Arguments) { close(accepted) })
 
 	err := sut.StartListening(context.Background(), suite.testSecret)
@@ -1295,6 +1296,58 @@ func (suite *ListenerTestSuite) TestStartListening_SnapshotReadError_KeepsListen
 
 // createValidTestTXTRecord creates a valid ShipPairingTXT record for testing
 // Uses test vectors from SHIP specification Annex A.3
+// hubAnswers runs a valid request through an active listener whose hub
+// answers OnPairingSuccess with err, and reports the result of the evaluation.
+func (suite *ListenerTestSuite) hubAnswers(err error) (*api.ShipPairingTXT, bool) {
+	txtRecord := suite.createValidTestTXTRecord()
+
+	suite.mockCrypto.EXPECT().
+		ValidateDigest(mock.AnythingOfType("api.PairingSecret"), mock.AnythingOfType("api.HMACParams"), mock.AnythingOfType("[]uint8")).
+		Return(nil).
+		Once()
+	suite.mockHistory.EXPECT().
+		HasSeenDigest(api.AlgorithmHMACSHA256, txtRecord.Digest).
+		Return(false).
+		Once()
+	suite.mockHub.EXPECT().
+		OnPairingSuccess(txtRecord.TrustId, txtRecord.TrustPar).
+		Return(err).
+		Once()
+	suite.mockHub.EXPECT().
+		OnPairingFailure(txtRecord.TrustId, txtRecord.TrustPar, err).
+		Return().
+		Once()
+
+	suite.mockMdns.EXPECT().SearchPairingServices(mock.AnythingOfType("func(*api.ShipPairingTXT) bool")).Return(nil).Once()
+	suite.Require().NoError(suite.sut.StartListening(context.Background(), suite.testSecret))
+
+	return txtRecord, suite.sut.handleMdnsDiscovery(txtRecord)
+}
+
+// A request the hub refuses is not accepted: its digest stays out of the
+// ring buffer (SHIP Pairing Service 9 step 4) and the listener goes on
+// processing requests (4.2 devA step 2).
+func (suite *ListenerTestSuite) TestHubRefusesRequest_ListenerKeepsListening() {
+	refusal := fmt.Errorf("%w: identifier conflict on fingerprint", api.ErrPairingIdentityConflict)
+
+	_, keepGoing := suite.hubAnswers(refusal)
+
+	assert.True(suite.T(), keepGoing, "the listener must go on after a refused request")
+	assert.True(suite.T(), suite.sut.GetListenerStatus().Active)
+	suite.mockHistory.AssertNotCalled(suite.T(), "RecordPairing", mock.Anything, mock.Anything)
+}
+
+// A request the hub defers during the replacement window of the trusted
+// addCu device stops the processing of addCu-requests (4.3) without being
+// consumed, so it is accepted when the listener evaluates it again later.
+func (suite *ListenerTestSuite) TestHubDefersRequest_ListenerStopsWithoutConsumingIt() {
+	_, keepGoing := suite.hubAnswers(api.ErrPairingDeferred)
+
+	assert.False(suite.T(), keepGoing)
+	assert.False(suite.T(), suite.sut.GetListenerStatus().Active)
+	suite.mockHistory.AssertNotCalled(suite.T(), "RecordPairing", mock.Anything, mock.Anything)
+}
+
 func (suite *ListenerTestSuite) createValidTestTXTRecord() *api.ShipPairingTXT {
 	return &api.ShipPairingTXT{
 		TxtVers:    "1",

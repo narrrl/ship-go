@@ -442,54 +442,9 @@ func (h *Hub) mergeOrAddService(candidate *api.ServiceDetails) (*api.ServiceDeta
 	h.muxReg.Lock()
 	defer h.muxReg.Unlock()
 
-	type match struct {
-		idx int
-		svc *api.ServiceDetails
-	}
-
-	var matches []match
-	for i, s := range h.remoteServices {
-		sSKI := s.SKI()
-		sFP := strings.ToUpper(s.Fingerprint())
-		sShip := s.ShipID()
-
-		if (candSKI != "" && sSKI == candSKI) ||
-			(candFP != "" && sFP == candFP) ||
-			(candShip != "" && sShip == candShip) {
-			matches = append(matches, match{i, s})
-		}
-	}
-
-	// Conflict check: aggregate the identifiers across candidate and all
-	// matches; any disagreement on a non-empty field is a hard conflict.
-	checkConflict := func(label, a, b string) error {
-		if a != "" && b != "" && !strings.EqualFold(a, b) {
-			return fmt.Errorf("identifier conflict on %s: %q vs %q", label, a, b)
-		}
-		return nil
-	}
-
-	mergedSKI, mergedFP, mergedShip := candSKI, candFP, candShip
-	for _, m := range matches {
-		mSKI, mFP, mShip := m.svc.SKI(), strings.ToUpper(m.svc.Fingerprint()), m.svc.ShipID()
-		if err := checkConflict("SKI", mergedSKI, mSKI); err != nil {
-			return nil, err
-		}
-		if err := checkConflict("fingerprint", mergedFP, mFP); err != nil {
-			return nil, err
-		}
-		if err := checkConflict("shipID", mergedShip, mShip); err != nil {
-			return nil, err
-		}
-		if mergedSKI == "" {
-			mergedSKI = mSKI
-		}
-		if mergedFP == "" {
-			mergedFP = mFP
-		}
-		if mergedShip == "" {
-			mergedShip = mShip
-		}
+	matches, err := h.matchingServicesLocked(candidate, nil)
+	if err != nil {
+		return nil, err
 	}
 
 	if len(matches) == 0 {
@@ -533,6 +488,82 @@ func (h *Hub) mergeOrAddService(candidate *api.ServiceDetails) (*api.ServiceDeta
 	}
 
 	return canonical, nil
+}
+
+// serviceMatch is a registry entry and its index in remoteServices.
+type serviceMatch struct {
+	idx int
+	svc *api.ServiceDetails
+}
+
+// matchingServicesLocked returns every registry entry, but except, whose SKI,
+// fingerprint or ShipID matches the candidate, and an error when the
+// identifiers of the candidate and the matches contradict each other on a
+// non-empty value. Must be called with muxReg held.
+func (h *Hub) matchingServicesLocked(candidate, except *api.ServiceDetails) ([]serviceMatch, error) {
+	candSKI := candidate.SKI()
+	candFP := strings.ToUpper(candidate.Fingerprint())
+	candShip := candidate.ShipID()
+
+	var matches []serviceMatch
+	for i, s := range h.remoteServices {
+		if s == except {
+			continue
+		}
+		sSKI := s.SKI()
+		sFP := strings.ToUpper(s.Fingerprint())
+		sShip := s.ShipID()
+
+		if (candSKI != "" && sSKI == candSKI) ||
+			(candFP != "" && sFP == candFP) ||
+			(candShip != "" && sShip == candShip) {
+			matches = append(matches, serviceMatch{i, s})
+		}
+	}
+
+	// Conflict check: aggregate the identifiers across candidate and all
+	// matches; any disagreement on a non-empty field is a hard conflict.
+	checkConflict := func(label, a, b string) error {
+		if a != "" && b != "" && !strings.EqualFold(a, b) {
+			return fmt.Errorf("identifier conflict on %s: %q vs %q", label, a, b)
+		}
+		return nil
+	}
+
+	mergedSKI, mergedFP, mergedShip := candSKI, candFP, candShip
+	for _, m := range matches {
+		mSKI, mFP, mShip := m.svc.SKI(), strings.ToUpper(m.svc.Fingerprint()), m.svc.ShipID()
+		if err := checkConflict("SKI", mergedSKI, mSKI); err != nil {
+			return nil, err
+		}
+		if err := checkConflict("fingerprint", mergedFP, mFP); err != nil {
+			return nil, err
+		}
+		if err := checkConflict("shipID", mergedShip, mShip); err != nil {
+			return nil, err
+		}
+		if mergedSKI == "" {
+			mergedSKI = mSKI
+		}
+		if mergedFP == "" {
+			mergedFP = mFP
+		}
+		if mergedShip == "" {
+			mergedShip = mShip
+		}
+	}
+
+	return matches, nil
+}
+
+// checkServiceConflict reports whether mergeOrAddService would refuse the
+// candidate once the entry except is gone, without changing the registry.
+func (h *Hub) checkServiceConflict(candidate, except *api.ServiceDetails) error {
+	h.muxReg.RLock()
+	defer h.muxReg.RUnlock()
+
+	_, err := h.matchingServicesLocked(candidate, except)
+	return err
 }
 
 // foldInto copies non-empty identifier / trust state from src into dst,

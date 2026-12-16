@@ -544,32 +544,17 @@ func (h *Hub) IsAnnouncingTo(shipID string) bool {
 var _ api.PairingHubInterface = (*Hub)(nil)
 
 // OnPairingSuccess handles successful pairing validation (implements PairingHubInterface)
-func (h *Hub) OnPairingSuccess(remoteShipID, remoteFingerprint string) {
+//
+// It returns nil when the device is trusted now. An error means the request
+// was not accepted and the trust store is unchanged: api.ErrPairingDeferred
+// while the trusted addCu device is in its replacement window, and
+// api.ErrPairingIdentityConflict or api.ErrInvalidTXTRecord when the
+// identifiers of the request cannot be trusted.
+func (h *Hub) OnPairingSuccess(remoteShipID, remoteFingerprint string) error {
 	// Validate inputs - reject empty fingerprints for security
 	if strings.TrimSpace(remoteFingerprint) == "" {
 		logging.Log().Error("Pairing rejected: empty fingerprint provided for ShipID:", remoteShipID)
-		return
-	}
-
-	// Pairing spec §4.3.1.b.i and §10.3: a successful addCu-request authorises
-	// devA to untrust the prior devZ and trust the new one. The transfer is
-	// mandatory whenever the prior devZ's fingerprint differs from the new
-	// request — independent of whether the SHIP ID is the same (legitimate
-	// cert rotation under a stable SHIP ID per SHIP §12.2.1) or different
-	// (operator replaced the device).
-	var replacedService *api.ServiceDetails = h.GetTrustedAddCuDevice()
-
-	if replacedService != nil && replacedService.ShipID() != "" && replacedService.Fingerprint() != remoteFingerprint {
-		if h.addCuReplacementTracker.IsInReplacementWindow() {
-			// §4.3.1.a 15-minute window still active - defer; the announcement
-			// will be re-evaluated when the timer expires.
-			logging.Log().Debug("Ignoring pairing announcement during replacement window",
-				"existingShipID", replacedService.ShipID(), "newShipID", remoteShipID)
-			return
-		}
-		replacedService.SetTrusted(false)
-		h.removeServiceEntry(replacedService)
-		h.addCuReplacementTracker.StopTimer(replacedService.ShipID())
+		return fmt.Errorf("%w: empty fingerprint", api.ErrInvalidTXTRecord)
 	}
 
 	// Build a candidate carrying everything we just learned and let the
@@ -579,10 +564,46 @@ func (h *Hub) OnPairingSuccess(remoteShipID, remoteFingerprint string) {
 	candidate, err := api.NewServiceDetails("", remoteFingerprint, remoteShipID)
 	if err != nil {
 		logging.Log().Error("OnPairingSuccess: invalid identifiers", "shipID", remoteShipID, "fingerprint", remoteFingerprint, "error", err)
-		return
+		return fmt.Errorf("%w: %w", api.ErrInvalidTXTRecord, err)
 	}
 	candidate.SetTrusted(true)
 	candidate.SetPairingType(api.PairingTypeAddCu)
+
+	// Pairing spec §4.3.1.b.i and §10.3: a successful addCu-request authorises
+	// devA to untrust the prior devZ and trust the new one. The transfer is
+	// mandatory whenever the prior devZ's fingerprint differs from the new
+	// request — independent of whether the SHIP ID is the same (legitimate
+	// cert rotation under a stable SHIP ID per SHIP §12.2.1) or different
+	// (operator replaced the device).
+	var replacedService *api.ServiceDetails = h.GetTrustedAddCuDevice()
+
+	// the entry to drop, when the trust moves to another certificate
+	var untrusted *api.ServiceDetails
+	if replacedService != nil && replacedService.ShipID() != "" && replacedService.Fingerprint() != remoteFingerprint {
+		if h.addCuReplacementTracker.IsInReplacementWindow() {
+			// §4.3.1.a 15-minute window still active - defer; the listener
+			// stops without consuming the request, and the timer expiry
+			// reactivates it, which evaluates the live requests again.
+			logging.Log().Debug("Deferring pairing announcement during replacement window",
+				"existingShipID", replacedService.ShipID(), "newShipID", remoteShipID)
+			return api.ErrPairingDeferred
+		}
+		untrusted = replacedService
+	}
+
+	// Refuse before anything changes: a conflict must neither cost the
+	// current devZ its trust nor leave the new one half trusted.
+	if err := h.checkServiceConflict(candidate, untrusted); err != nil {
+		logging.Log().Error("OnPairingSuccess rejected: identifier conflict",
+			"shipID", remoteShipID, "fingerprint", remoteFingerprint, "error", err)
+		return fmt.Errorf("%w: %w", api.ErrPairingIdentityConflict, err)
+	}
+
+	if untrusted != nil {
+		untrusted.SetTrusted(false)
+		h.removeServiceEntry(untrusted)
+		h.addCuReplacementTracker.StopTimer(untrusted.ShipID())
+	}
 
 	service, err := h.mergeOrAddService(candidate)
 	if err != nil {
@@ -590,7 +611,7 @@ func (h *Hub) OnPairingSuccess(remoteShipID, remoteFingerprint string) {
 		// different ShipID — possible impersonation attempt.
 		logging.Log().Error("OnPairingSuccess rejected: identifier conflict",
 			"shipID", remoteShipID, "fingerprint", remoteFingerprint, "error", err)
-		return
+		return fmt.Errorf("%w: %w", api.ErrPairingIdentityConflict, err)
 	}
 
 	logging.Log().Trace("Pairing success - trust established immediately - ShipID:", remoteShipID, "Fingerprint:", remoteFingerprint)
@@ -619,6 +640,8 @@ func (h *Hub) OnPairingSuccess(remoteShipID, remoteFingerprint string) {
 
 	// we have to initiate checking the mds records again, to trigger a connection
 	h.mdns.RequestMdnsEntries()
+
+	return nil
 }
 
 // OnPairingFailure handles pairing validation failure (implements PairingHubInterface)

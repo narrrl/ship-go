@@ -80,6 +80,17 @@ var (
 	ErrOperationCancelled     = errors.New("pairing operation cancelled")
 	ErrDeviceAlreadyPaired    = errors.New("device is already paired/trusted")
 
+	// ErrPairingDeferred is the answer of the hub to a valid addCu-request
+	// that arrives while the trusted addCu device is in its replacement
+	// window (SHIP Pairing Service 4.3 1.a): processing of addCu-requests
+	// stays off, and the request is evaluated again once the window ended.
+	ErrPairingDeferred = errors.New("pairing request deferred: the paired addCu device may still come back")
+	// ErrPairingIdentityConflict is the answer of the hub to a valid
+	// request whose SHIP ID or fingerprint belongs to a trusted service with
+	// other identifiers, e.g. a node trusted by the SKI of another
+	// certificate under the same SHIP ID (SHIP Pairing Service 10.4).
+	ErrPairingIdentityConflict = errors.New("pairing request conflicts with a trusted service")
+
 	// Validation errors (used by validation functions)
 	ErrInvalidHMACDigest     = errors.New("invalid HMAC digest")
 	ErrReplayAttackDetected  = errors.New("replay attack detected - digest already seen")

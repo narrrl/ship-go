@@ -114,15 +114,23 @@ type PairingListenerInterface interface {
 // PairingHubInterface - Interface for Hub integration
 // Implemented by Hub, used by PairingService
 type PairingHubInterface interface {
-	// OnPairingSuccess is called when SHIP pairing completes successfully.
-	// The hub should add the device to its trust store and enable connections.
-	// This callback indicates that HMAC validation passed and the device should
-	// be automatically trusted for SHIP connections.
+	// OnPairingSuccess is called when a shippairing request passed the
+	// evaluation of the listener (HMAC valid, not a replay). The hub adds the
+	// device to its trust store and enables connections.
+	//
+	// The listener stores the digest of the request in its ring buffer and
+	// deactivates the processing of addCu-requests only when the hub accepts
+	// the request (returns nil). An error leaves the request unconsumed:
+	//   - ErrPairingDeferred: the trusted addCu device is in its replacement
+	//     window; the listener stops, and the hub reactivates it when the
+	//     window ends, which evaluates the request again
+	//   - any other error: the request is refused and reported through
+	//     OnPairingFailure; the listener keeps processing requests
 	//
 	// Parameters:
 	//   - remoteShipID: The SHIP ID of the successfully paired device
 	//   - remoteFingerprint: SHA-256 fingerprint of the device's certificate
-	OnPairingSuccess(remoteShipID, remoteFingerprint string)
+	OnPairingSuccess(remoteShipID, remoteFingerprint string) error
 
 	// OnPairingFailure is called when SHIP pairing fails.
 	// The hub should not trust the device and may log the failure for security monitoring.

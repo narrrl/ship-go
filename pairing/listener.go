@@ -3,6 +3,7 @@ package pairing
 import (
 	"context"
 	"encoding/hex"
+	"errors"
 	"strings"
 	"sync"
 	"time"
@@ -34,6 +35,11 @@ type PairingListener struct {
 
 	// Thread safety
 	mux sync.RWMutex
+	// evalMux serialises the evaluation of requests: the browse callback
+	// and the snapshot read by StartListening may deliver records at the
+	// same time, and devA SHALL NOT evaluate two or more shippairing
+	// requests in parallel (SHIP Pairing Service 9).
+	evalMux sync.Mutex
 }
 
 // NewPairingListener creates a new pairing listener
@@ -264,15 +270,30 @@ func (l *PairingListener) handlePairingRequest(txtRecord *api.ShipPairingTXT) bo
 		return true // Continue listening
 	}
 
-	// SHIP Pairing Service autonomous operation per specification section 4.2:
-	// "devA SHALL trust" after successful evaluation - no user interaction required
+	// SHIP Pairing Service 4.2 devA step 3: trust the devZ of an accepted
+	// request, without user interaction. The hub has the last word: it
+	// defers a request while the trusted addCu device is in its replacement
+	// window (4.3 1.a) and refuses one that conflicts with its trust store.
+	// Either way the request is not accepted, so it must not be consumed:
+	// its digest stays out of the ring buffer (9 step 4 stores only the
+	// digest of an accepted request), and a refused request leaves the
+	// processing of addCu-requests on (4.2 devA step 2: ignore it, go on).
+	if err := l.hub.OnPairingSuccess(txtRecord.TrustId, txtRecord.TrustPar); err != nil {
+		l.notifyFailure(txtRecord.TrustId, txtRecord.TrustPar, err)
+		if errors.Is(err, api.ErrPairingDeferred) {
+			// 4.3: processing stays off while the pairing with the current
+			// devZ is intended; the hub reactivates the listener when the
+			// replacement window ends, which evaluates this request again
+			l.mux.Lock()
+			l.stopListeningInternal()
+			l.mux.Unlock()
+			return false
+		}
+		return true // Continue listening
+	}
 
-	// Record successful pairing in ring buffer per SHIP spec section 11
+	// Record successful pairing in ring buffer per SHIP spec section 9 step 4 and 11.3
 	l.history.RecordPairing(txtRecord.Alg, txtRecord.Digest)
-
-	// Establish trust automatically per SHIP spec (no conditions)
-	// The hub will store this as pending pairing trust until SKI is resolved via mDNS
-	l.hub.OnPairingSuccess(txtRecord.TrustId, txtRecord.TrustPar)
 
 	// Stop listening after acceptance per SHIP spec section 4.3
 	l.mux.Lock()
@@ -284,6 +305,9 @@ func (l *PairingListener) handlePairingRequest(txtRecord *api.ShipPairingTXT) bo
 
 // handleMdnsDiscovery processes mDNS discoveries (internal method for testing)
 func (l *PairingListener) handleMdnsDiscovery(txtRecord *api.ShipPairingTXT) bool {
+	l.evalMux.Lock()
+	defer l.evalMux.Unlock()
+
 	l.mux.RLock()
 	listening := l.listening
 	l.mux.RUnlock()
