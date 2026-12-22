@@ -74,6 +74,10 @@ type Hub struct {
 
 	hasStarted bool
 
+	// set by Shutdown until the next Start: no connection is dialled or
+	// registered any more. Guarded by muxCon, like the connections it is about
+	isShutdown bool
+
 	// For tracking server startup errors
 	serverStartErr error
 	serverStarted  chan struct{}
@@ -194,6 +198,10 @@ func (h *Hub) Start() error {
 	h.serverStarted = make(chan struct{})
 	h.serverStartErr = nil
 
+	h.muxCon.Lock()
+	h.isShutdown = false
+	h.muxCon.Unlock()
+
 	// start the websocket server
 	if err := h.startWebsocketServer(); err != nil {
 		return fmt.Errorf("failed to start hub: %w", err)
@@ -290,6 +298,10 @@ func (h *Hub) startPairingService() {
 
 // close all connections
 func (h *Hub) Shutdown() {
+	// First of all, so that no attempt under way ends in a connection that the
+	// closing of the connections below does not see
+	h.abortDials()
+
 	// Stop all announcement lifetime timers to prevent post-shutdown callbacks
 	h.announcementLifetimeTracker.StopAll()
 

@@ -224,6 +224,10 @@ func (h *Hub) connectFoundService(remoteService *api.ServiceDetails, host, port,
 	state := newDialState()
 	if ski := remoteService.SKI(); ski != "" {
 		h.muxCon.Lock()
+		if h.isShutdown {
+			h.muxCon.Unlock()
+			return nil
+		}
 		if _, connected := h.connections[ski]; connected || h.connectionsInitiating[ski] != nil {
 			h.muxCon.Unlock()
 			return nil
@@ -238,6 +242,11 @@ func (h *Hub) connectFoundService(remoteService *api.ServiceDetails, host, port,
 		}()
 	}
 
+	// not a failure: there is nothing left to try, and nothing to try again
+	if h.isShuttingDown() {
+		return nil
+	}
+
 	// Check connection limit before initiating new connection
 	if err := h.validateConnectionLimit(); err != nil {
 		return err
@@ -248,6 +257,10 @@ func (h *Hub) connectFoundService(remoteService *api.ServiceDetails, host, port,
 	// Establish WebSocket connection
 	conn, err := h.establishWebSocketConnection(host, port, path, state, remoteService)
 	if err != nil {
+		if h.isShuttingDown() {
+			return nil
+		}
+
 		// SHIP 12.2.2: an incoming connection took this attempt over while it was in
 		// flight. Not a failure - no retry, no backoff - as long as that connection
 		// actually establishes itself.
@@ -283,6 +296,11 @@ func (h *Hub) connectFoundService(remoteService *api.ServiceDetails, host, port,
 	} else {
 		logging.Log().Error("outgoing connection: identifier conflict during merge",
 			"ski", remoteService.SKI(), "fingerprint", remoteService.Fingerprint(), "error", mergeErr)
+	}
+
+	if h.isShuttingDown() {
+		h.safeClose(conn, "hub shutdown")
+		return nil
 	}
 
 	// SHIP 12.2.2: an incoming connection took over while we were dialling. The

@@ -148,6 +148,30 @@ func (h *Hub) retire(connection api.ShipConnectionInterface) {
 	}()
 }
 
+// abortDials ends every outgoing connection attempt under way, and keeps new ones from
+// starting and connections from being registered until the hub is started again
+func (h *Hub) abortDials() {
+	h.muxCon.Lock()
+	h.isShutdown = true
+	dials := make([]*dialState, 0, len(h.connectionsInitiating))
+	for _, dial := range h.connectionsInitiating {
+		dials = append(dials, dial)
+	}
+	h.muxCon.Unlock()
+
+	for _, dial := range dials {
+		dial.supersede()
+	}
+}
+
+// isShuttingDown reports whether the hub was shut down and not started again
+func (h *Hub) isShuttingDown() bool {
+	h.muxCon.RLock()
+	defer h.muxCon.RUnlock()
+
+	return h.isShutdown
+}
+
 // registerConnection registers a new SHIP connection, retiring any connection it
 // displaces (SHIP 12.2.2: the most recent connection is the one that is kept).
 //
@@ -158,6 +182,13 @@ func (h *Hub) registerConnection(connection api.ShipConnectionInterface) {
 	h.muxCon.Lock()
 
 	ski := connection.RemoteSKI()
+	if h.isShutdown {
+		h.muxCon.Unlock()
+		logging.Log().Debug("closing a connection that was made during the shutdown", ski)
+		connection.CloseConnection(false, 0, "hub shutdown")
+		return
+	}
+
 	displaced := h.connections[ski]
 	if displaced == connection {
 		displaced = nil
